@@ -1404,11 +1404,14 @@ pub(in crate::models) mod tests {
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(8)).await;
         tokio::time::resume();
-        http.send("data: [DONE]\n\n").await;
+        let text = json!({"choices":[{"delta":{"content":"ready"}}]});
+        http.send(&format!("data: {text}\n\n")).await;
         assert_eq!(
             http.events.next().await.unwrap().unwrap(),
-            BrainEvent::Finished
+            BrainEvent::TextDelta("ready".into())
         );
+        http.wait_cue().await;
+        http.stall().await;
     }
 
     pub(in crate::models) async fn two_frames(adapter: &str, records: &[Value]) -> Value {

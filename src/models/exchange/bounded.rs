@@ -262,6 +262,7 @@ struct ResponseWatch<'a> {
     epoch: &'a HttpEpoch,
     events: &'a Events<BrainEvent>,
     local_stall: bool,
+    streaming: bool,
     last_progress: Option<Instant>,
     wait_reported: bool,
 }
@@ -295,7 +296,7 @@ impl ResponseWatch<'_> {
         }
         tokio::select! {
             biased;
-            _ = sleep_until(since + LOCAL_STALL), if self.local_stall && since + LOCAL_STALL < deadline =>
+            _ = sleep_until(since + LOCAL_STALL), if self.local_stall && self.streaming && since + LOCAL_STALL < deadline =>
                 Err(ModelError::NoProgress("model_stalled".into()).into()),
             result = &mut pending => result,
         }
@@ -695,6 +696,7 @@ impl<C: Codec> Client<C> {
             epoch: &history.epoch,
             events,
             local_stall: cfg.transport.is_direct_http_loopback(),
+            streaming: false,
             last_progress: None,
             wait_reported: false,
         };
@@ -754,6 +756,7 @@ impl<C: Codec> Client<C> {
             let bytes = C::tool_bytes(&reply);
             let reasoning = C::reasoning_bytes(&reply);
             if !delta.is_empty() || bytes > tool_bytes || reasoning > reasoning_bytes || completed {
+                watch.streaming = true;
                 watch.last_progress = Some(Instant::now());
                 watch.wait_reported = false;
             }
@@ -1306,10 +1309,17 @@ pub(in crate::models) mod tests {
     }
 
     #[tokio::test]
-    async fn http_watchdog_retires_loopback_without_headers() {
+    async fn http_watchdog_allows_cold_start_before_headers() {
         let mut http = PendingHttp::start(20).await;
         http.wait_cue().await;
-        http.stall().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(8)).await;
+        tokio::time::resume();
+        http.first_text("data: [DONE]\n\n").await;
+        assert_eq!(
+            http.events.next().await.unwrap().unwrap(),
+            BrainEvent::Finished
+        );
     }
 
     #[tokio::test]
@@ -1384,14 +1394,21 @@ pub(in crate::models) mod tests {
     }
 
     #[tokio::test]
-    async fn http_watchdog_late_headers_do_not_restart_wait() {
+    async fn http_watchdog_headers_and_empty_deltas_do_not_start_streaming() {
         let mut http = PendingHttp::start(20).await;
         http.wait_cue().await;
         http.send(SSE_HEADERS).await;
         http.send("data: {\"choices\":[],\"usage\":{\"input_tokens\":1}}\n\n")
             .await;
         http.empty_tool_deltas().await;
-        http.stall().await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(8)).await;
+        tokio::time::resume();
+        http.send("data: [DONE]\n\n").await;
+        assert_eq!(
+            http.events.next().await.unwrap().unwrap(),
+            BrainEvent::Finished
+        );
     }
 
     pub(in crate::models) async fn two_frames(adapter: &str, records: &[Value]) -> Value {

@@ -159,6 +159,9 @@ pub(in crate::models) struct Assistant {
 pub(in crate::models) trait Codec: Clone + Send + Sync + 'static {
     type Reply: Default + Send;
     const CHAT: bool = false;
+    fn defer_tool_drafts(&self) -> bool {
+        false
+    }
     fn drain_usage(&self) -> bool {
         true
     }
@@ -762,7 +765,7 @@ impl<C: Codec> Client<C> {
             }
             tool_bytes = bytes;
             reasoning_bytes = reasoning;
-            if !delta.is_empty() {
+            if !delta.is_empty() && !(cfg.tools && self.codec.defer_tool_drafts()) {
                 turn.check_response(&history.epoch)?;
                 events.emit(BrainEvent::TextDelta(delta.into())).await?;
             }
@@ -784,6 +787,8 @@ impl<C: Codec> Client<C> {
     ) -> Result<(), ModelError> {
         let config = &self.config;
         let mut recovery = Recovery::default();
+        let defer = config.tools && self.codec.defer_tool_drafts();
+        let mut rejected = None;
         let (calls, updates, finish_rule, text) = loop {
             let reply = match self
                 .complete(ctx, history, recovery.attempts() > 0, &turn, events)
@@ -808,7 +813,6 @@ impl<C: Codec> Client<C> {
             {
                 return Err(invalid_response());
             }
-            turn.items.extend(reply.items);
             match history.epoch.batch(
                 config.motor,
                 reply.calls.iter(),
@@ -817,7 +821,10 @@ impl<C: Codec> Client<C> {
                 config.blocks,
                 config.still,
             ) {
-                Ok((updates, finish)) => break (reply.calls, updates, finish, reply.text),
+                Ok((updates, finish)) => {
+                    turn.items.extend(reply.items);
+                    break (reply.calls, updates, finish, reply.text);
+                }
                 Err(batch) => {
                     // A malformed export may contain a path. Never echo or persist
                     // its raw arguments in a correction request.
@@ -829,6 +836,24 @@ impl<C: Codec> Client<C> {
                     {
                         return Err(batch.error);
                     }
+                    let mut items = reply.items;
+                    if defer {
+                        // Compare only rejected batches, ignoring generated call IDs.
+                        let signature: Vec<_> = reply.calls.iter()
+                            .map(|c| (c.name.clone(), c.arguments.clone()))
+                            .collect();
+                        if rejected.as_ref() == Some(&signature) {
+                            return Err(batch.error);
+                        }
+                        rejected = Some(signature);
+                        // Preserve structured tool calls and results, never replay failed narration.
+                        for item in &mut items {
+                            if item["role"] == "assistant" {
+                                item["content"] = json!("");
+                            }
+                        }
+                    }
+                    turn.items.extend(items);
                     recovery.retry(batch.error)?;
                     if let Some((owner, _)) = turn.owner {
                         tokio::select! {
@@ -862,6 +887,11 @@ impl<C: Codec> Client<C> {
             history.epoch.accepted(events).await?;
         }
         turn.check_response(&history.epoch)?;
+        // Only publish an accepted Ollama reply, once, after checking the epoch.
+        if defer && !text.is_empty() {
+            events.emit(BrainEvent::TextDelta(text.clone())).await?;
+            turn.check_response(&history.epoch)?;
+        }
         history.stage(item, &text);
         history.scene = turn.scene;
         history.messages.append(&mut turn.items);
@@ -1475,6 +1505,64 @@ pub(in crate::models) mod tests {
         assert_eq!(sent, [1, 3]);
         assert_eq!(body.to_string().matches("/9j/").count(), 1);
         body
+    }
+
+    fn malformed_ollama_call() -> Value {
+        json!({"message":{"content":"discarded draft","tool_calls":[
+            {"function":{"name":"semantic_action","arguments":{"target":"editor"}}}
+        ]},"done":true})
+    }
+
+    #[tokio::test]
+    async fn ollama_invalid_then_corrected_emits_only_valid_action_and_text() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model = brain::build(&profile("ollama", &listener), None).unwrap();
+        let input = stream::iter([BrainInput::Text("type in focused editor".into())]);
+        let server = async {
+            let first = reply(&listener, &[malformed_ollama_call()]).await;
+            let tools = first["tools"].as_array().unwrap();
+            let text = tools.iter().find(|t| t["function"]["name"] == "text").unwrap();
+            assert_eq!(text["function"]["parameters"]["additionalProperties"], false);
+            assert_eq!(text["function"]["parameters"]["required"], json!(["text"]));
+            reply(&listener, &[
+                json!({"message":{"content":"accepted"},"done":false}),
+                json!({"message":{"tool_calls":[
+                    {"function":{"name":"text","arguments":{"text":"你好"}}}
+                ]},"done":true})
+            ]).await
+        };
+        let (result, body) = tokio::join!(
+            model.open(context(), input.boxed()).try_collect::<Vec<_>>(), server
+        );
+        let events = result.unwrap();
+        assert!(!body.to_string().contains("discarded draft"));
+        assert!(body.to_string().contains("INVALID_TOOL_ARGUMENTS"));
+        assert!(body.to_string().contains("repair"));
+        let messages: Vec<_> = events.iter().filter_map(|event| match event {
+            BrainEvent::TextDelta(s) => Some(s.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(messages, ["accepted"]);
+        assert_eq!(events.iter().filter(|e| matches!(e, BrainEvent::Update { .. })).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn ollama_identical_rejection_stops_without_publishing_or_acting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let model = brain::build(&profile("ollama", &listener), None).unwrap();
+        let input = stream::iter([BrainInput::Text("test".into())]);
+        let server = async {
+            for _ in 0..2 {
+                reply(&listener, &[malformed_ollama_call()]).await;
+            }
+        };
+        let (events, ()) = tokio::join!(
+            model.open(context(), input.boxed()).collect::<Vec<_>>(), server
+        );
+        assert!(events.iter().any(|e| matches!(e, Err(ModelError::Protocol(_)))));
+        assert!(!events.iter().any(|e| matches!(e,
+            Ok(BrainEvent::Update { .. } | BrainEvent::TextDelta(_))
+        )));
     }
 
     async fn owner_request(

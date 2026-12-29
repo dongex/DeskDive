@@ -110,6 +110,10 @@ impl Codec for Protocol {
     type Reply = Reply;
     const CHAT: bool = true;
 
+    fn defer_tool_drafts(&self) -> bool {
+        matches!(self, Self::Ollama { .. })
+    }
+
     fn drain_usage(&self) -> bool {
         !matches!(self, Self::Anthropic { .. } | Self::Ollama { .. })
     }
@@ -129,7 +133,11 @@ impl Codec for Protocol {
                 json!({"type":"tool_result","tool_use_id":call.id,"content":result.to_string()})
             }
             Protocol::Ollama { .. } => {
-                json!({"role":"tool","tool_name":call.name,"content":result.to_string()})
+                let mut feedback = result.clone();
+                if result["code"] == "INVALID_TOOL_ARGUMENTS" {
+                    feedback["repair"] = json!("The batch was rejected. Use the exact declared field names and JSON types. Correct the call without narrating or repeating it. If uncertain, stop and report the problem.");
+                }
+                json!({"role":"tool","tool_name":call.name,"content":feedback.to_string()})
             }
             _ => json!({"role":"tool","tool_call_id":call.id,"content":result.to_string()}),
         }
@@ -170,7 +178,7 @@ impl Codec for Protocol {
     fn request(
         &self,
         cfg: &Settings,
-        declarations: Vec<Value>,
+        mut declarations: Vec<Value>,
         epoch: &HttpEpoch,
         messages: Vec<Value>,
     ) -> Result<reqwest::RequestBuilder, ModelError> {
@@ -196,6 +204,7 @@ impl Codec for Protocol {
                 ));
             }
             Self::Ollama { think } => {
+                ollama::describe_tools(&mut declarations);
                 if let Some(keep) = &cfg.cache.keep_alive {
                     payload["keep_alive"] = json!(keep);
                 }

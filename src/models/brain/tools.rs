@@ -533,6 +533,41 @@ pub(in crate::models) fn checked(
     validate().inspect_err(|failure| warn_rejected(name, &args, failure.code))
 }
 
+// Never log model-supplied keys, argument values, or arbitrary tool names.
+fn argument_shape(name: &str, args: &Value) -> String {
+    let Some(spec) = schema(name) else {
+        return "unknown".into();
+    };
+    let Some(obj) = args.as_object() else {
+        return "non_object".into();
+    };
+    let params = &spec["parameters"];
+    let mut fields = Vec::new();
+    for key in params["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+        if !obj.contains_key(key) {
+            fields.push(format!("{key}:missing"));
+        }
+    }
+    for (key, value) in obj {
+        if key != "finish_on_success" && params["properties"].get(key).is_none() {
+            if !fields.iter().any(|s| s == "unexpected") {
+                fields.push("unexpected".into());
+            }
+            continue;
+        }
+        let kind = match value {
+            Value::Object(_) => "object",
+            Value::Array(_) => "array",
+            Value::String(_) => "string",
+            Value::Number(_) => "number",
+            Value::Bool(_) => "bool",
+            Value::Null => "null",
+        };
+        fields.push(format!("{key}:{kind}"));
+    }
+    fields.join(",")
+}
+
 fn warn_rejected(name: &str, args: &Value, tool_code: &'static str) {
     let category = if schema(name).is_some() {
         "desktop"
@@ -542,6 +577,8 @@ fn warn_rejected(name: &str, args: &Value, tool_code: &'static str) {
     tracing::warn!(
         category,
         tool_code,
+        tool = if category == "desktop" { name } else { "unknown" },
+        fields = %argument_shape(name, args),
         field_count = args.as_object().map_or(0, |a| a.len()),
         "tool_rejected"
     );
@@ -884,6 +921,34 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ollama_rejection_metadata_never_contains_values_or_untrusted_keys() {
+        let args = json!({"target":"private text","secret-key":"secret-value"});
+        let shape = argument_shape("semantic_action", &args);
+        assert!(shape.contains("target:string"));
+        assert!(shape.contains("intent:missing"));
+        assert!(shape.contains("expected_effect:missing"));
+        assert!(shape.contains("unexpected"));
+        assert!(!shape.contains("secret") && !shape.contains("private"));
+        assert_eq!(argument_shape("unknown-private", &args), "unknown");
+    }
+
+    #[test]
+    fn ollama_invalid_actions_still_fail_closed() {
+        use super::super::MotorMode;
+        for (name, args) in [
+            ("semantic_action", json!({"target":"notepad.exe"})),
+            ("text", json!({"text":"hello","extra":true})),
+            ("text", json!({"text":false})),
+            ("click", json!({"target":{"point":{"x":1.3,"y":0.5}}})),
+            ("key", json!({"chord":"Ctrl+S"})),
+            ("text", json!({"text":"hello","finish_on_success":"true"})),
+        ] {
+            assert!(checked(MotorMode::Direct, name, args, true).is_err());
+        }
+        assert!(checked(MotorMode::Direct, "text", json!({"text":"中文"}), true).is_ok());
+    }
 
     #[test]
     fn gateway_flat_targets_follow_the_motor_mode() {

@@ -33,6 +33,25 @@ pub(in crate::models) fn think(profile: &ProfileConfig) -> Result<Option<Value>,
     Ok((profile.thinking == Some(true)).then_some(json!(true)))
 }
 
+// Preserve the mode-specific schemas. Never infer a target or execute prose as a call.
+pub(super) fn describe_tools(tools: &mut [Value]) {
+    for tool in tools {
+        let hint = match tool["name"].as_str().unwrap_or_default() {
+            "semantic_action" => "Supply all three string fields: intent, target, expected_effect. For an app launch use intent launch_app and identify the requested application.",
+            "text" => "Only for a focused editable field. Pass the exact requested text as a string in the text field, not content or value. Do not describe typing or draw a label.",
+            "key" => "Use chord as a JSON array of strings, never a joined string.",
+            "click" => "Use the target object specified below, not a stringified object. Never guess coordinates.",
+            "annotate" | "box" | "arrow" | "label" | "circle" => "Only for an explicit request to draw or highlight. Never use annotations to enter text or operate the UI.",
+            _ => "",
+        };
+        tool["parameters"]["additionalProperties"] = json!(false);
+        if !hint.is_empty() {
+            let original = tool["description"].as_str().unwrap_or_default();
+            tool["description"] = json!(format!("{original} {hint}"));
+        }
+    }
+}
+
 pub(super) fn absorb(reply: &mut Reply, record: &Value) -> Result<bool, ModelError> {
     let message = &record["message"];
     if let Some(text) = message["content"].as_str() {

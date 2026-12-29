@@ -1,0 +1,38 @@
+name: Ollama Windows x64 test build
+on:
+  push:
+    branches: [fix/v0.5.2-ollama-first-response]
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: cargo test --locked --lib http_watchdog_ -- --nocapture
+      - run: cargo test --locked --lib models::brain::ollama
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist
+          Copy-Item target/x86_64-pc-windows-msvc/release/deskdive.exe,LICENSE-APACHE,LICENSE-MIT,NOTICE dist
+          Copy-Item THIRD_PARTY_LICENSES dist -Recurse
+          ./dist/deskdive.exe --version
+          $hash = (Get-FileHash dist/deskdive.exe -Algorithm SHA256).Hash
+          "$hash  deskdive.exe" | Tee-Object dist/SHA256SUMS
+          $env:GITHUB_SHA | Set-Content dist/COMMIT.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: DeskDive-0.5.2-ollama-windows-x64
+          path: dist/
+          if-no-files-found: error
